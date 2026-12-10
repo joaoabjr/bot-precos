@@ -8,12 +8,12 @@ Monitora os grupos e canais de promoção em que a **sua conta do Telegram** est
 
 No topo do `bot.py` existem duas listas que você edita:
 
-1. **`PALAVRAS_CHAVE`** — alerta direto, **sempre avisa** quando a frase/termos aparecerem (ex.: `"menor valor postado"`).
-2. **`PRODUTOS`** — acompanha um produto específico (ex.: `"Fone Redragon Zeus Pro"`), extrai o preço à vista em `R$` (ignorando valores de parcelas como `10x de R$ ...`), grava o menor preço histórico em `precos.db` e avisa quando bate recorde ou fica abaixo do `teto_preco` opcional.
+1. **`PALAVRAS_CHAVE`**: alerta direto, **sempre avisa** quando a frase/termos aparecerem (ex.: `"menor valor postado"`).
+2. **`PRODUTOS`**: acompanha um produto específico (ex.: `"Fone Redragon Zeus Pro"`), extrai o preço à vista em `R$` (ignorando valores de parcelas como `10x de R$ ...`), grava o menor preço histórico em `precos.db` e avisa quando bate recorde ou fica abaixo do `teto_preco` opcional.
 
 ---
 
-## Passo a passo para o primeiro teste (5 minutos)
+## Passo a passo para o primeiro teste
 
 ### 1. Criar o arquivo `.env`
 Copie `.env.example` para `.env` na mesma pasta (no PowerShell):
@@ -23,11 +23,8 @@ Copy-Item .env.example .env
 ```
 
 ### 2. Ativar o CallMeBot (WhatsApp gratuito)
-1. Confira o número atual do CallMeBot na página oficial:
-   https://www.callmebot.com/blog/free-api-whatsapp-messages/
-   (último número divulgado: `+34 644 31 95 65`).
-2. Salve esse número nos contatos do seu celular e mande no WhatsApp a mensagem exata:
-   `I allow callmebot to send me messages`
+1. Confira o número atual do CallMeBot na página oficial: https://www.callmebot.com/blog/free-api-whatsapp-messages/ (muda de tempos em tempos).
+2. Salve esse número nos contatos do seu celular e mande no WhatsApp a mensagem exata: `I allow callmebot to send me messages`
 3. Anote a **APIKEY** que ele responder e coloque no `.env` em `CALLMEBOT_APIKEY` e seu número com DDI+DDD em `MEU_WHATSAPP` (ex.: `+5511999999999`).
 4. Teste se o WhatsApp já está recebendo:
 
@@ -50,12 +47,12 @@ No terminal, dentro desta pasta:
 python bot.py
 ```
 
-Na **primeira vez**, o Telethon vai pedir seu telefone do Telegram (com `+55...`) e o código de confirmação que chega no próprio app do Telegram (e a senha de 2 etapas, se você usar). Depois disso ele cria o arquivo `sessao_telegram.session` e não pede login de novo.
+Na **primeira vez**, o Telethon vai pedir seu telefone do Telegram (com `+55...`) e o código de confirmação que chega no próprio app do Telegram (e a senha de 2 etapas, se houver). Depois disso ele cria o arquivo `sessao_telegram.session` e não pede login de novo.
 
 ### 5. Como testar na prática
 - Crie um grupo privado de teste no Telegram (ou use um grupo onde você já está) e envie uma mensagem como:
   `Headset Redragon Zeus Pro por R$ 219,90 - menor valor postado https://exemplo.com/oferta`
-- O alerta deve chegar no seu WhatsApp (e nas suas Mensagens Salvas do Telegram) em poucos segundos!
+- O alerta deve chegar no seu WhatsApp (e nas suas Mensagens Salvas do Telegram) em alguns segundos.
 
 ---
 
@@ -75,6 +72,6 @@ python bot.py --listar-grupos
 python bot.py
 ```
 
-## Segurança
+## Observações importantes
 - Nunca compartilhe os arquivos `.env` ou `sessao_telegram.session`.
 - Este bot é **somente leitura** nos grupos/canais (não envia mensagens em grupos, evitando qualquer risco de spam na conta).
