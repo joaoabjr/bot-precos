@@ -29,6 +29,7 @@ import unicodedata
 import urllib.error
 import urllib.parse
 import urllib.request
+from datetime import datetime, timedelta, timezone
 from typing import Any
 
 logging.basicConfig(
@@ -75,6 +76,8 @@ PALAVRAS_CHAVE: list[str | list[str]] = [
     "bug",
     "baixou",
     "promoção relâmpago",
+    "menor valor",
+    "corre",
     # Exemplos extras:
     # "bug de preco",
     # ["cupom", "100%"],
@@ -100,6 +103,11 @@ PRODUTOS: list[dict[str, Any]] = [
     {
         "nome": "Monitor Samsung 21'",
         "palavras_chave": ["monitor", "21", "samsung"],
+        "teto_preco": None,
+    },
+    {
+        "nome": "Tênis Adidas Handball Spezial",
+        "palavras_chave": ["handball", "spezial"],
         "teto_preco": None,
     },
     # Adicione outros produtos copiando o bloco acima:
@@ -132,6 +140,15 @@ GRUPOS_MONITORADOS: list[str | int] = [
 
 # Opcional: grupos/canais que o bot deve ignorar (ex.: família, trabalho).
 GRUPOS_IGNORADOS: list[str | int] = []
+
+# 3) BUSCA NO HISTÓRICO AO INICIAR (recupera ofertas enquanto o bot estava offline):
+#    Salva no precos.db a última mensagem vista em cada canal e, ao ligar de novo,
+#    varre só o que chegou nesse intervalo — limitado ao teto de horas abaixo.
+BUSCAR_HISTORICO_AO_INICIAR = True
+BUSCAR_HISTORICO_HORAS = 24            # máximo de horas atrás para varrer
+HISTORICO_MAX_MENSAGENS_POR_CANAL = 200
+HISTORICO_PAUSA_ENVIO_SEGUNDOS = 3.0   # pausa (rate limit) entre envios no WhatsApp
+HISTORICO_MAX_ALERTAS = 8              # acima disso, envia os mais recentes + 1 resumo
 
 # ===========================================================================
 # Credenciais e notificações (lidas do arquivo .env)
@@ -278,6 +295,10 @@ def init_db(path: str = DB_PATH) -> sqlite3.Connection:
         "CREATE TABLE IF NOT EXISTS avisados "
         "(chave TEXT PRIMARY KEY, quando TEXT)"
     )
+    db.execute(
+        "CREATE TABLE IF NOT EXISTS estado_canais "
+        "(chat_id INTEGER PRIMARY KEY, ultimo_msg_id INTEGER NOT NULL, ultima_data TEXT NOT NULL)"
+    )
     # Compatibilidade caso exista tabela antiga criada com coluna "link"
     cols = {
         row[1] for row in db.execute("PRAGMA table_info(avisados)").fetchall()
@@ -333,6 +354,58 @@ def marcar_avisado(db: sqlite3.Connection, chave: str) -> None:
     db.commit()
 
 
+def _normalizar_utc(dt: datetime) -> datetime:
+    if dt.tzinfo is None:
+        return dt.replace(tzinfo=timezone.utc)
+    return dt.astimezone(timezone.utc)
+
+
+def obter_estado_canal(
+    db: sqlite3.Connection, chat_id: int
+) -> tuple[int, datetime] | None:
+    row = db.execute(
+        "SELECT ultimo_msg_id, ultima_data FROM estado_canais WHERE chat_id = ?",
+        (chat_id,),
+    ).fetchone()
+    if not row:
+        return None
+    try:
+        data_utc = _normalizar_utc(datetime.fromisoformat(row[1]))
+    except ValueError:
+        return None
+    return int(row[0]), data_utc
+
+
+def atualizar_estado_canal(
+    db: sqlite3.Connection, chat_id: int, msg_id: int, msg_date: datetime
+) -> None:
+    data_iso = _normalizar_utc(msg_date).isoformat()
+    db.execute(
+        "INSERT INTO estado_canais (chat_id, ultimo_msg_id, ultima_data) "
+        "VALUES (?, ?, ?) "
+        "ON CONFLICT(chat_id) DO UPDATE SET "
+        "ultima_data = CASE "
+        "  WHEN excluded.ultimo_msg_id >= estado_canais.ultimo_msg_id THEN excluded.ultima_data "
+        "  ELSE estado_canais.ultima_data END, "
+        "ultimo_msg_id = MAX(estado_canais.ultimo_msg_id, excluded.ultimo_msg_id)",
+        (chat_id, int(msg_id), data_iso),
+    )
+    db.commit()
+
+
+def calcular_corte_historico(
+    ultima_data: datetime | None,
+    agora: datetime | None = None,
+    max_horas: float = BUSCAR_HISTORICO_HORAS,
+) -> datetime:
+    """Retorna a data mínima para varrer o histórico (nunca mais antiga que max_horas)."""
+    agora_utc = _normalizar_utc(agora or datetime.now(timezone.utc))
+    limite = agora_utc - timedelta(hours=max_horas)
+    if ultima_data is not None:
+        return max(_normalizar_utc(ultima_data), limite)
+    return limite
+
+
 # ===========================================================================
 # Motor de avaliação de mensagem (usado em produção e no --testar-filtro)
 # ===========================================================================
@@ -343,6 +416,7 @@ def avaliar_mensagem(
     db: sqlite3.Connection | None,
     link_post: str | None = None,
     registrar_no_banco: bool = True,
+    data_historico: datetime | None = None,
 ) -> dict[str, Any] | None:
     """Avalia se a mensagem bateu alguma regra e monta o texto do alerta.
 
@@ -427,7 +501,13 @@ def avaliar_mensagem(
     if len(trecho) > 500:
         trecho = trecho[:497].rstrip() + "..."
 
-    linhas = ["🔔 *ALERTA DE PROMOÇÃO*"]
+    if data_historico is not None:
+        data_local = _normalizar_utc(data_historico).astimezone()
+        cabecalho = f"🕒 *ALERTA DO HISTÓRICO* ({data_local.strftime('%d/%m %H:%M')})"
+    else:
+        cabecalho = "🔔 *ALERTA DE PROMOÇÃO*"
+
+    linhas = [cabecalho]
     linhas.extend(motivos)
     if preco is not None:
         linhas.append(f"💰 Preço detectado: {formatar_reais(preco)}")
@@ -626,7 +706,198 @@ async def listar_grupos() -> None:
     await client.disconnect()
 
 
-async def iniciar_monitoramento() -> None:
+async def enviar_alerta(
+    client, db: sqlite3.Connection, titulo: str, resultado: dict[str, Any]
+) -> bool:
+    """Envia o alerta pelos canais configurados e marca como avisado no banco."""
+    aviso = resultado["aviso"]
+    enviou_algo = False
+
+    if NOTIFY_WHATSAPP != "none":
+        if await enviar_whatsapp(aviso):
+            enviou_algo = True
+
+    if NOTIFY_TELEGRAM_SAVED:
+        try:
+            await client.send_message("me", aviso, link_preview=False)
+            enviou_algo = True
+            log.info("Cópia enviada para suas Mensagens Salvas no Telegram.")
+        except Exception as exc:  # noqa: BLE001
+            log.warning("Falha ao enviar para Mensagens Salvas: %s", exc)
+
+    if enviou_algo:
+        marcar_avisado(db, resultado["chave_dedup"])
+        log.info(
+            "ALERTA ENVIADO | Grupo: %s | Match: %s | Preço: %s",
+            titulo,
+            ", ".join(resultado["matches"]),
+            formatar_reais(resultado["preco"])
+            if resultado["preco"] is not None
+            else "sem preço",
+        )
+    else:
+        log.warning(
+            "Match detectado (%s), mas nenhum canal de aviso conseguiu enviar.",
+            ", ".join(resultado["matches"]),
+        )
+    return enviou_algo
+
+
+def selecionar_alertas_historico(
+    pendencias: list[dict[str, Any]], max_alertas: int = HISTORICO_MAX_ALERTAS
+) -> tuple[list[dict[str, Any]], list[dict[str, Any]]]:
+    """Separa os alertas individuais a enviar (mais recentes) e o excedente para resumo."""
+    ordenadas = sorted(pendencias, key=lambda item: item["data"])
+    if max_alertas <= 0 or len(ordenadas) <= max_alertas:
+        return ordenadas, []
+    return ordenadas[-max_alertas:], ordenadas[:-max_alertas]
+
+
+def montar_resumo_historico(excedentes: list[dict[str, Any]]) -> str:
+    linhas = [
+        f"📋 *RESUMO DO HISTÓRICO* (+{len(excedentes)} alertas mais antigos nas últimas {BUSCAR_HISTORICO_HORAS}h)"
+    ]
+    for item in excedentes[-12:]:
+        res = item["resultado"]
+        data_str = _normalizar_utc(item["data"]).astimezone().strftime("%d/%m %H:%M")
+        preco_str = (
+            f" — {formatar_reais(res['preco'])}" if res["preco"] is not None else ""
+        )
+        matches_str = ", ".join(res["matches"])
+        linhas.append(f"• [{data_str}] {item['titulo']}: {matches_str}{preco_str}")
+    if len(excedentes) > 12:
+        linhas.append(f"... e mais {len(excedentes) - 12} ofertas mais antigas.")
+    return "\n".join(linhas)
+
+
+async def verificar_historico(client, db: sqlite3.Connection) -> None:
+    """Varre mensagens postadas enquanto o bot esteve offline (máximo de BUSCAR_HISTORICO_HORAS)."""
+    agora_utc = datetime.now(timezone.utc)
+    log.info(
+        "Verificando histórico dos canais monitorados (máx. últimas %sh)...",
+        BUSCAR_HISTORICO_HORAS,
+    )
+
+    pendencias: list[dict[str, Any]] = []
+    chaves_lote: set[str] = set()
+    canais_lidos = 0
+    mensagens_lidas = 0
+
+    async for dialog in client.iter_dialogs():
+        if not (dialog.is_group or dialog.is_channel):
+            continue
+
+        username = getattr(dialog.entity, "username", None)
+        titulo = dialog.name or username or f"chat_{dialog.id}"
+        if not chat_permitido(dialog.id, titulo, username):
+            continue
+
+        canais_lidos += 1
+        estado = obter_estado_canal(db, dialog.id)
+        ultimo_msg_id = estado[0] if estado else 0
+        ultima_data = estado[1] if estado else None
+        corte = calcular_corte_historico(ultima_data, agora_utc, BUSCAR_HISTORICO_HORAS)
+
+        msgs_novas = []
+        async for msg in client.iter_messages(
+            dialog.entity, limit=HISTORICO_MAX_MENSAGENS_POR_CANAL
+        ):
+            if not msg.date:
+                continue
+            msg_utc = _normalizar_utc(msg.date)
+            if ultimo_msg_id and msg.id <= ultimo_msg_id:
+                break
+            if msg_utc < corte:
+                break
+            msgs_novas.append(msg)
+
+        if msgs_novas:
+            # Atualiza o checkpoint com a mensagem mais recente vista neste canal
+            atualizar_estado_canal(db, dialog.id, msgs_novas[0].id, msgs_novas[0].date)
+            msgs_novas.reverse()  # processa da mais antiga para a mais nova
+            mensagens_lidas += len(msgs_novas)
+
+            for msg in msgs_novas:
+                texto = msg.raw_text or ""
+                if not texto.strip():
+                    continue
+                links = extrair_links_mensagem(msg, texto)
+                link_post = f"https://t.me/{username}/{msg.id}" if username else None
+                resultado = avaliar_mensagem(
+                    texto=texto,
+                    grupo=titulo,
+                    links=links,
+                    db=db,
+                    link_post=link_post,
+                    registrar_no_banco=True,
+                    data_historico=msg.date,
+                )
+                if not resultado:
+                    continue
+                if resultado["chave_dedup"] in chaves_lote:
+                    continue
+                chaves_lote.add(resultado["chave_dedup"])
+                pendencias.append(
+                    {
+                        "titulo": titulo,
+                        "resultado": resultado,
+                        "data": _normalizar_utc(msg.date),
+                    }
+                )
+        elif estado is None and getattr(dialog, "message", None):
+            # Primeira execução sem msgs novas na janela: grava o ponto atual
+            atualizar_estado_canal(
+                db,
+                dialog.id,
+                dialog.message.id,
+                dialog.message.date or agora_utc,
+            )
+
+    if not pendencias:
+        log.info(
+            "Histórico verificado (%d canais, %d mensagens novas): nenhum match pendente.",
+            canais_lidos,
+            mensagens_lidas,
+        )
+        return
+
+    para_enviar, excedentes = selecionar_alertas_historico(
+        pendencias, HISTORICO_MAX_ALERTAS
+    )
+    log.info(
+        "Histórico: %d match(es) encontrado(s) — enviando %d alerta(s) com pausa de %.1fs entre envios%s.",
+        len(pendencias),
+        len(para_enviar),
+        HISTORICO_PAUSA_ENVIO_SEGUNDOS,
+        f" (+1 resumo de {len(excedentes)} mais antigos)" if excedentes else "",
+    )
+
+    for idx, item in enumerate(para_enviar):
+        if idx > 0 and HISTORICO_PAUSA_ENVIO_SEGUNDOS > 0:
+            await asyncio.sleep(HISTORICO_PAUSA_ENVIO_SEGUNDOS)
+        await enviar_alerta(client, db, item["titulo"], item["resultado"])
+
+    if excedentes:
+        if HISTORICO_PAUSA_ENVIO_SEGUNDOS > 0:
+            await asyncio.sleep(HISTORICO_PAUSA_ENVIO_SEGUNDOS)
+        resumo = montar_resumo_historico(excedentes)
+        enviou_resumo = False
+        if NOTIFY_WHATSAPP != "none":
+            if await enviar_whatsapp(resumo):
+                enviou_resumo = True
+        if NOTIFY_TELEGRAM_SAVED:
+            try:
+                await client.send_message("me", resumo, link_preview=False)
+                enviou_resumo = True
+            except Exception as exc:  # noqa: BLE001
+                log.warning("Falha ao enviar resumo para Mensagens Salvas: %s", exc)
+        if enviou_resumo:
+            for item in excedentes:
+                marcar_avisado(db, item["resultado"]["chave_dedup"])
+            log.info("Resumo de %d alertas antigos enviado.", len(excedentes))
+
+
+async def iniciar_monitoramento(buscar_historico: bool = BUSCAR_HISTORICO_AO_INICIAR) -> None:
     if not PALAVRAS_CHAVE and not PRODUTOS:
         log.warning(
             "Nenhuma palavra-chave ou produto configurado em PALAVRAS_CHAVE / PRODUTOS!"
@@ -637,14 +908,30 @@ async def iniciar_monitoramento() -> None:
     db = init_db()
     client = _criar_cliente_telegram()
 
+    await client.start()
+    me = await client.get_me()
+    nome_conta = f"{me.first_name or ''} {me.last_name or ''}".strip() or me.username
+    log.info("Conectado no Telegram como: %s", nome_conta)
+    log.info("Palavras-chave diretas: %s", PALAVRAS_CHAVE)
+    log.info(
+        "Produtos monitorados: %s", [p.get("nome") for p in PRODUTOS]
+    )
+    log.info(
+        "Avisos: WhatsApp=%s | Mensagens Salvas Telegram=%s",
+        NOTIFY_WHATSAPP,
+        NOTIFY_TELEGRAM_SAVED,
+    )
+
+    if buscar_historico:
+        try:
+            await verificar_historico(client, db)
+        except Exception as exc:  # noqa: BLE001
+            log.warning("Erro ao verificar histórico (seguindo para escuta ao vivo): %s", exc)
+
     @client.on(events.NewMessage())
     async def ao_receber_mensagem(event):
         # Escuta apenas grupos e canais (ignora conversas privadas / Mensagens Salvas)
         if not (event.is_group or event.is_channel):
-            return
-
-        texto = event.raw_text or ""
-        if not texto.strip():
             return
 
         chat = await event.get_chat()
@@ -656,6 +943,15 @@ async def iniciar_monitoramento() -> None:
         username = getattr(chat, "username", None)
 
         if not chat_permitido(event.chat_id, titulo, username):
+            return
+
+        if event.message and event.message.date:
+            atualizar_estado_canal(
+                db, event.chat_id, event.message.id, event.message.date
+            )
+
+        texto = event.raw_text or ""
+        if not texto.strip():
             return
 
         links = extrair_links_mensagem(event.message, texto)
@@ -674,51 +970,9 @@ async def iniciar_monitoramento() -> None:
         if not resultado:
             return
 
-        aviso = resultado["aviso"]
-        enviou_algo = False
+        await enviar_alerta(client, db, titulo, resultado)
 
-        if NOTIFY_WHATSAPP != "none":
-            if await enviar_whatsapp(aviso):
-                enviou_algo = True
-
-        if NOTIFY_TELEGRAM_SAVED:
-            try:
-                await client.send_message("me", aviso, link_preview=False)
-                enviou_algo = True
-                log.info("Cópia enviada para suas Mensagens Salvas no Telegram.")
-            except Exception as exc:  # noqa: BLE001
-                log.warning("Falha ao enviar para Mensagens Salvas: %s", exc)
-
-        if enviou_algo:
-            marcar_avisado(db, resultado["chave_dedup"])
-            log.info(
-                "ALERTA ENVIADO | Grupo: %s | Match: %s | Preço: %s",
-                titulo,
-                ", ".join(resultado["matches"]),
-                formatar_reais(resultado["preco"])
-                if resultado["preco"] is not None
-                else "sem preço",
-            )
-        else:
-            log.warning(
-                "Match detectado (%s), mas nenhum canal de aviso conseguiu enviar.",
-                ", ".join(resultado["matches"]),
-            )
-
-    await client.start()
-    me = await client.get_me()
-    nome_conta = f"{me.first_name or ''} {me.last_name or ''}".strip() or me.username
-    log.info("Conectado no Telegram como: %s", nome_conta)
-    log.info("Palavras-chave diretas: %s", PALAVRAS_CHAVE)
-    log.info(
-        "Produtos monitorados: %s", [p.get("nome") for p in PRODUTOS]
-    )
-    log.info(
-        "Avisos: WhatsApp=%s | Mensagens Salvas Telegram=%s",
-        NOTIFY_WHATSAPP,
-        NOTIFY_TELEGRAM_SAVED,
-    )
-    log.info("Monitorando grupos e canais... (Ctrl+C para parar)")
+    log.info("Monitorando grupos e canais ao vivo... (Ctrl+C para parar)")
 
     try:
         await client.run_until_disconnected()
@@ -747,6 +1001,11 @@ def main() -> None:
         "--listar-grupos",
         action="store_true",
         help="Lista todos os grupos e canais em que sua conta do Telegram está.",
+    )
+    parser.add_argument(
+        "--sem-historico",
+        action="store_true",
+        help="Inicia monitorando apenas ao vivo, sem varrer o histórico offline.",
     )
     args = parser.parse_args()
 
@@ -778,7 +1037,11 @@ def main() -> None:
         asyncio.run(listar_grupos())
         return
 
-    asyncio.run(iniciar_monitoramento())
+    asyncio.run(
+        iniciar_monitoramento(
+            buscar_historico=BUSCAR_HISTORICO_AO_INICIAR and not args.sem_historico
+        )
+    )
 
 
 if __name__ == "__main__":

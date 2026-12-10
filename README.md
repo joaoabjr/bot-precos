@@ -10,6 +10,7 @@ No topo do `bot.py` existem duas listas que você edita:
 
 1. **`PALAVRAS_CHAVE`**: alerta direto, **sempre avisa** quando a frase/termos aparecerem (ex.: `"menor valor postado"`).
 2. **`PRODUTOS`**: acompanha um produto específico (ex.: `"Fone Redragon Zeus Pro"`), extrai o preço à vista em `R$` (ignorando valores de parcelas como `10x de R$ ...`), grava o menor preço histórico em `precos.db` e avisa quando bate recorde ou fica abaixo do `teto_preco` opcional.
+3. **Busca automática no histórico (offline catch-up)**: salva em `precos.db` a última mensagem lida em cada canal e, quando você ligar o bot novamente, varre automaticamente o que foi postado enquanto estava desligado (limitado às últimas **24h**), aplicando pausa de rate limit entre envios no CallMeBot e resumindo excedentes se houver muitos alertas acumulados.
 
 ---
 
@@ -68,8 +69,11 @@ python bot.py --testar-whatsapp
 # Ver a lista de todos os grupos e canais da sua conta (útil para filtrar grupos)
 python bot.py --listar-grupos
 
-# Iniciar o monitoramento
+# Iniciar o monitoramento (varre o histórico offline até 24h e depois escuta ao vivo)
 python bot.py
+
+# Iniciar apenas ao vivo, sem varrer o histórico offline
+python bot.py --sem-historico
 ```
 
 ## Observações importantes
