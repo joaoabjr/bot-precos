@@ -1,0 +1,20 @@
+# Credenciais e sessão do Telegram (NUNCA subir para Git)
+.env
+.env.*
+!.env.example
+*.session
+*.session-journal
+
+# Banco de dados local
+precos.db
+*.db
+
+# Arquivos locais / ferramentas do editor
+.github/modernize/
+README.pdf
+
+# Python
+__pycache__/
+*.pyc
+.venv/
+venv/
