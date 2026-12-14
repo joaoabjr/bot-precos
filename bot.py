@@ -77,7 +77,6 @@ PALAVRAS_CHAVE: list[str | list[str]] = [
     "baixou",
     "promoção relâmpago",
     "menor valor",
-    "corre",
     # Exemplos extras:
     # "bug de preco",
     # ["cupom", "100%"],
@@ -106,10 +105,20 @@ PRODUTOS: list[dict[str, Any]] = [
         "teto_preco": None,
     },
     {
-        "nome": "Tênis Adidas Handball Spezial",
-        "palavras_chave": ["handball", "spezial"],
+        "nome": "Monitor 24'",
+        "palavras_chave": ["monitor", "24", "samsung", "aoc", "lg", "philips", "acer", "benq", "alienware", "dell", "hp", "mancer"],
         "teto_preco": None,
     },
+    {
+        "nome": "Tênis Adidas Handball Spezial",
+        "palavras_chave": ["handball", "spezial", "adidas"],
+        "teto_preco": None,
+    },
+    {
+        "nome": "Relógio de pulso",
+        "palavras_chave": ["orient", "relógio", "casio", "hilfiger", "seiko"],
+        "teto_preco": 500.00,
+    }
     # Adicione outros produtos copiando o bloco acima:
     # {
     #     "nome": "SSD NVMe 1TB",
